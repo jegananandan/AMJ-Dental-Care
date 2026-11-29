@@ -1,39 +1,88 @@
-from email.message import EmailMessage
+import base64
 import logging
-import smtplib
+import os
 from typing import Optional
+
+import httpx
 
 from app.core.config import settings
 
 logger = logging.getLogger(__name__)
 
+BREVO_API_URL = "https://api.brevo.com/v3/smtp/email"
+
 
 class EmailService:
+    def _get_api_key(self) -> str:
+        return (getattr(settings, "BREVO_API_KEY", "") or os.getenv("BREVO_API_KEY", "")).strip()
+
+    def _get_from_email(self) -> str:
+        return (settings.SMTP_FROM_EMAIL or settings.SMTP_USERNAME or "").strip()
+
     def _is_configured(self) -> bool:
-        return bool(
-            settings.SMTP_HOST
-            and settings.SMTP_PORT
-            and settings.SMTP_USERNAME
-            and settings.SMTP_PASSWORD
-        )
+        return bool(self._get_api_key() and self._get_from_email())
+
+    def _send_brevo_email(
+        self,
+        to_email: str,
+        subject: str,
+        plain_body: str,
+        html_body: str,
+        attachment: Optional[dict[str, str]] = None,
+    ) -> tuple[bool, Optional[str]]:
+        """Send an email via Brevo Transactional Email HTTPS API.
+        Never logs the API key or OTP contents.
+        """
+        api_key = self._get_api_key()
+        from_email = self._get_from_email()
+
+        payload: dict = {
+            "sender": {"name": "AMJ Dental Care", "email": from_email},
+            "to": [{"email": to_email}],
+            "subject": subject,
+            "textContent": plain_body,
+            "htmlContent": html_body,
+        }
+        if attachment:
+            payload["attachment"] = [attachment]
+
+        headers = {
+            "api-key": api_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+        try:
+            with httpx.Client(timeout=15.0) as client:
+                response = client.post(BREVO_API_URL, json=payload, headers=headers)
+                response.raise_for_status()
+            return True, None
+        except httpx.TimeoutException:
+            logger.error("Brevo API request timed out while sending to %s", to_email)
+            return False, "Email service timed out. Please try again."
+        except httpx.HTTPStatusError as exc:
+            status_code = exc.response.status_code
+            logger.error("Brevo API returned HTTP %s for %s", status_code, to_email)
+            return False, f"Email delivery failed (HTTP {status_code})."
+        except httpx.RequestError as exc:
+            logger.error("Brevo API connection error for %s: %s", to_email, type(exc).__name__)
+            return False, "Unable to reach email service. Please try again."
+        except Exception as exc:
+            logger.error("Unexpected error sending email to %s: %s", to_email, type(exc).__name__)
+            return False, "Unable to send email. Please try again."
 
     def send_otp_email(self, to_email: str, otp: str) -> tuple[bool, Optional[str]]:
-        """Send a branded AMJ Dental Care OTP email using SMTP TLS (port 587).
-        Returns (success, error_message). Never logs SMTP_PASSWORD or production OTPs.
+        """Send a branded AMJ Dental Care OTP email using Brevo Transactional Email API.
+        Returns (success, error_message). Never logs API key or OTPs.
         """
         if not self._is_configured():
             if settings.DEV_MODE:
-                logger.info("[DEV MODE] SMTP not configured; email OTP simulated for %s", to_email)
+                logger.info("[DEV MODE] Brevo API not configured; email OTP simulated for %s", to_email)
                 return True, None
-            logger.error("SMTP credentials are not configured in production mode")
+            logger.error("Brevo API key or sender email is not configured in production mode")
             return False, "Email OTP service is not configured."
 
-        from_email = settings.SMTP_FROM_EMAIL or settings.SMTP_USERNAME
-
-        msg = EmailMessage()
-        msg["Subject"] = "AMJ Dental Care — Your Verification Code"
-        msg["From"] = f"AMJ Dental Care <{from_email}>"
-        msg["To"] = to_email
+        subject = "AMJ Dental Care — Your Verification Code"
 
         plain_body = (
             f"Hello,\n\n"
@@ -89,21 +138,16 @@ class EmailService:
 </html>
 """
 
-        msg.set_content(plain_body)
-        msg.add_alternative(html_body, subtype="html")
-
-        try:
-            with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=15) as server:
-                server.ehlo()
-                server.starttls()
-                server.ehlo()
-                server.login(settings.SMTP_USERNAME, settings.SMTP_PASSWORD)
-                server.send_message(msg)
-            logger.info("Sent OTP email to %s via %s:%s", to_email, settings.SMTP_HOST, settings.SMTP_PORT)
+        ok, err = self._send_brevo_email(
+            to_email=to_email,
+            subject=subject,
+            plain_body=plain_body,
+            html_body=html_body,
+        )
+        if ok:
+            logger.info("Sent OTP email to %s via Brevo API", to_email)
             return True, None
-        except Exception as exc:
-            logger.error("Failed to send OTP email to %s: %s", to_email, type(exc).__name__)
-            return False, "Unable to send verification email. Please check your email address or try again."
+        return False, err or "Unable to send verification email. Please check your email address or try again."
 
     def send_appointment_confirmation_email(
         self,
@@ -116,22 +160,18 @@ class EmailService:
         appt_time: str,
         pdf_path: Optional[str] = None,
     ) -> tuple[bool, Optional[str]]:
-        """Send appointment confirmation email with generated PDF attached via Gmail SMTP TLS."""
+        """Send appointment confirmation email with generated PDF attached via Brevo API."""
         if not self._is_configured():
             if settings.DEV_MODE:
                 logger.info(
-                    "[DEV MODE] SMTP not configured; confirmation email simulated for %s (appt=%s)",
+                    "[DEV MODE] Brevo API not configured; confirmation email simulated for %s (appt=%s)",
                     to_email,
                     appointment_id,
                 )
                 return True, None
             return False, "Email service is not configured."
 
-        from_email = settings.SMTP_FROM_EMAIL or settings.SMTP_USERNAME
-        msg = EmailMessage()
-        msg["Subject"] = "Appointment Confirmation – AMJ Dental Care"
-        msg["From"] = f"AMJ Dental Care <{from_email}>"
-        msg["To"] = to_email
+        subject = "Appointment Confirmation – AMJ Dental Care"
 
         plain_body = (
             f"Hello {patient_name},\n\n"
@@ -184,34 +224,30 @@ class EmailService:
   </body>
 </html>
 """
-        msg.set_content(plain_body)
-        msg.add_alternative(html_body, subtype="html")
 
+        attachment = None
         if pdf_path:
             try:
                 with open(pdf_path, "rb") as f:
                     pdf_bytes = f.read()
-                msg.add_attachment(
-                    pdf_bytes,
-                    maintype="application",
-                    subtype="pdf",
-                    filename=f"AMJ-Dental-Confirmation-{appointment_id[:8]}.pdf",
-                )
+                attachment = {
+                    "content": base64.b64encode(pdf_bytes).decode("ascii"),
+                    "name": f"AMJ-Dental-Confirmation-{appointment_id[:8]}.pdf",
+                }
             except Exception as exc:
-                logger.error("Failed to attach PDF %s: %s", pdf_path, type(exc).__name__)
+                logger.error("Failed to read/encode PDF %s: %s", pdf_path, type(exc).__name__)
 
-        try:
-            with smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT, timeout=15) as server:
-                server.ehlo()
-                server.starttls()
-                server.ehlo()
-                server.login(settings.SMTP_USERNAME, settings.SMTP_PASSWORD)
-                server.send_message(msg)
-            logger.info("Sent confirmation email to %s for appointment %s", to_email, appointment_id)
+        ok, err = self._send_brevo_email(
+            to_email=to_email,
+            subject=subject,
+            plain_body=plain_body,
+            html_body=html_body,
+            attachment=attachment,
+        )
+        if ok:
+            logger.info("Sent confirmation email to %s for appointment %s via Brevo API", to_email, appointment_id)
             return True, None
-        except Exception as exc:
-            logger.error("Failed to send confirmation email for %s: %s", appointment_id, type(exc).__name__)
-            return False, f"Email delivery failed ({type(exc).__name__})."
+        return False, err or "Email delivery failed."
 
 
 email_service = EmailService()

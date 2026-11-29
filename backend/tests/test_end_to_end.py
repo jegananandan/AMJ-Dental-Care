@@ -220,19 +220,21 @@ def test_full_appointment_workflow_and_validations(client):
 
 
 def test_email_otp_smtp_cooldown_expiry_and_confirmation_pdf_email(client):
+    import base64
+    import re
     from tests.conftest import TestingSessionLocal
 
-    mock_smtp = MagicMock()
-    mock_smtp.__enter__.return_value = mock_smtp
-    mock_smtp.__exit__.return_value = False
+    mock_response = MagicMock()
+    mock_response.raise_for_status.return_value = None
+    mock_http_client = MagicMock()
+    mock_http_client.__enter__.return_value = mock_http_client
+    mock_http_client.__exit__.return_value = False
+    mock_http_client.post.return_value = mock_response
 
     with (
-        patch.object(settings, "SMTP_HOST", "smtp.gmail.com"),
-        patch.object(settings, "SMTP_PORT", 587),
-        patch.object(settings, "SMTP_USERNAME", "clinic@gmail.com"),
-        patch.object(settings, "SMTP_PASSWORD", "app-password-secret"),
+        patch.object(settings, "BREVO_API_KEY", "test-brevo-api-key"),
         patch.object(settings, "SMTP_FROM_EMAIL", "clinic@gmail.com"),
-        patch("app.services.email_service.smtplib.SMTP", return_value=mock_smtp) as smtp_cls,
+        patch("app.services.email_service.httpx.Client", return_value=mock_http_client) as client_cls,
     ):
         # 1. Send Email OTP -> never exposes dev_otp even in DEV_MODE
         res = client.post("/auth/send-otp", json={"email": "patient.email@example.com"})
@@ -241,18 +243,18 @@ def test_email_otp_smtp_cooldown_expiry_and_confirmation_pdf_email(client):
         assert "dev_otp" not in body
         user_id = body["user_id"]
 
-        smtp_cls.assert_called_once_with("smtp.gmail.com", 587, timeout=15)
-        mock_smtp.starttls.assert_called_once()
-        mock_smtp.login.assert_called_once_with("clinic@gmail.com", "app-password-secret")
-        mock_smtp.send_message.assert_called_once()
-        sent_msg = mock_smtp.send_message.call_args[0][0]
-        assert "AMJ Dental Care" in sent_msg["Subject"]
-        assert sent_msg["To"] == "patient.email@example.com"
+        client_cls.assert_called_once_with(timeout=15.0)
+        mock_http_client.post.assert_called_once()
+        call_args = mock_http_client.post.call_args
+        assert call_args.args[0] == "https://api.brevo.com/v3/smtp/email"
+        assert call_args.kwargs["headers"]["api-key"] == "test-brevo-api-key"
+        payload = call_args.kwargs["json"]
+        assert payload["sender"]["email"] == "clinic@gmail.com"
+        assert payload["to"] == [{"email": "patient.email@example.com"}]
+        assert "AMJ Dental Care" in payload["subject"]
 
-        # Extract OTP from sent email text
-        plain_part = sent_msg.get_body(preferencelist=("plain",)).get_content()
-        import re
-        m = re.search(r"(\d{6})", plain_part)
+        # Extract OTP from sent email textContent
+        m = re.search(r"(\d{6})", payload["textContent"])
         assert m is not None
         real_otp = m.group(1)
 
@@ -279,24 +281,24 @@ def test_email_otp_smtp_cooldown_expiry_and_confirmation_pdf_email(client):
         assert "expired" in exp_res.json()["detail"].lower()
 
         # 4. Request fresh OTP and verify successfully
-        mock_smtp.send_message.reset_mock()
+        mock_http_client.post.reset_mock()
         res2 = client.post("/auth/send-otp", json={"email": "patient.email@example.com"})
         assert res2.status_code == 200
         assert "dev_otp" not in res2.json()
-        sent_msg2 = mock_smtp.send_message.call_args[0][0]
-        real_otp2 = re.search(r"(\d{6})", sent_msg2.get_body(preferencelist=("plain",)).get_content()).group(1)
+        payload2 = mock_http_client.post.call_args.kwargs["json"]
+        real_otp2 = re.search(r"(\d{6})", payload2["textContent"]).group(1)
 
         ok = client.post("/auth/verify-otp", json={"user_id": user_id, "otp": real_otp2})
         assert ok.status_code == 200
         tokens = ok.json()
         p_headers = {"Authorization": f"Bearer {tokens['access_token']}"}
 
-        # 5. Book appointment with full patient details -> auto-generates PDF & sends Gmail confirmation
+        # 5. Book appointment with full patient details -> auto-generates PDF & sends Brevo confirmation
         services = client.get("/services").json()
         specialists = client.get("/specialists").json()
         target_date = _next_open_date(5)
 
-        mock_smtp.send_message.reset_mock()
+        mock_http_client.post.reset_mock()
         book_res = client.post(
             "/appointments",
             json={
@@ -317,13 +319,17 @@ def test_email_otp_smtp_cooldown_expiry_and_confirmation_pdf_email(client):
         appt = book_res.json()
         assert appt["email_status"] == "sent"
 
-        # Verify PDF attachment was sent via SMTP
-        conf_msg = mock_smtp.send_message.call_args[0][0]
-        assert conf_msg["Subject"] == "Appointment Confirmation – AMJ Dental Care"
-        attachments = list(conf_msg.iter_attachments())
+        # Verify Brevo API call & Base64-encoded PDF attachment
+        conf_call = mock_http_client.post.call_args
+        assert conf_call.args[0] == "https://api.brevo.com/v3/smtp/email"
+        conf_payload = conf_call.kwargs["json"]
+        assert conf_payload["subject"] == "Appointment Confirmation – AMJ Dental Care"
+        assert conf_payload["to"] == [{"email": "patient.email@example.com"}]
+        attachments = conf_payload["attachment"]
         assert len(attachments) == 1
-        assert attachments[0].get_content_type() == "application/pdf"
-        assert attachments[0].get_payload(decode=True)[:4] == b"%PDF"
+        assert attachments[0]["name"].endswith(".pdf")
+        decoded_pdf = base64.b64decode(attachments[0]["content"])
+        assert decoded_pdf[:4] == b"%PDF"
 
         # Verify no duplicate PatientProfile was created
         db = TestingSessionLocal()
@@ -336,7 +342,7 @@ def test_email_otp_smtp_cooldown_expiry_and_confirmation_pdf_email(client):
             db.close()
 
         # 6. Email failure must NOT undo or duplicate the saved appointment; admin can resend
-        mock_smtp.send_message.side_effect = RuntimeError("SMTP down")
+        mock_http_client.post.side_effect = RuntimeError("Brevo unreachable")
         fail_book = client.post(
             "/appointments",
             json={
@@ -356,8 +362,8 @@ def test_email_otp_smtp_cooldown_expiry_and_confirmation_pdf_email(client):
         failed_appt = fail_book.json()
         assert failed_appt["email_status"] == "failed"
 
-        # Admin resend confirmation email succeeds once SMTP recovers
-        mock_smtp.send_message.side_effect = None
+        # Admin resend confirmation email succeeds once Brevo recovers
+        mock_http_client.post.side_effect = None
         adm_tokens = client.post(
             "/auth/admin/login",
             json={"email": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD},

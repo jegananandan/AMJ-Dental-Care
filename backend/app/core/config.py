@@ -35,7 +35,8 @@ class Settings(BaseSettings):
     OTP_RATE_LIMIT_MAX: int = 5
     OTP_RESEND_COOLDOWN_SECONDS: int = 60
 
-    # Email / Gmail SMTP
+    # Email / Gmail SMTP & Brevo API
+    BREVO_API_KEY: str = ""
     SMTP_HOST: str = "smtp.gmail.com"
     SMTP_PORT: int = 587
     SMTP_USERNAME: str = ""
