@@ -1,8 +1,9 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from jose import JWTError
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -112,31 +113,45 @@ def verify_otp(request: VerifyOTPRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/admin/login", response_model=AdminLoginResponse)
-def admin_login(request: AdminLoginRequest, db: Session = Depends(get_db)):
-    """Secure email + password login for clinic administrators."""
-    admin = db.query(Admin).filter(Admin.email == request.email).first()
-    if not admin or not admin.password_hash:
+def admin_login(
+    request: AdminLoginRequest,
+    http_request: Request,
+    db: Session = Depends(get_db),
+):
+    """Secure email + password login for clinic administrators with brute-force protection."""
+    normalized_email = str(request.email).strip().lower()
+    client_ip = auth_service.get_client_ip(http_request)
+
+    if not auth_service.check_admin_login_allowed(db, client_ip, normalized_email):
         raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid email or password",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Please try again later.",
         )
-    if not verify_password(request.password, admin.password_hash):
+
+    admin = db.query(Admin).filter(func.lower(Admin.email) == normalized_email).first()
+    if not admin or not admin.password_hash or not verify_password(request.password, admin.password_hash):
+        auth_service.record_admin_login_failure(db, client_ip, normalized_email)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
         )
     user = db.query(User).filter(User.id == admin.user_id).first()
     if not user or user.role != "admin":
+        auth_service.record_admin_login_failure(db, client_ip, normalized_email)
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="Admin access required",
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid email or password",
         )
 
+    auth_service.clear_admin_login_failures(db, client_ip, normalized_email)
     user.last_login = datetime.now(timezone.utc)
     db.commit()
 
-    token_data = {"sub": user.id, "role": "admin"}
-    access_token = create_access_token(token_data)
+    token_data = {"sub": user.id, "role": "admin", "tv": admin.token_version}
+    access_token = create_access_token(
+        token_data,
+        expires_delta=timedelta(minutes=settings.ADMIN_ACCESS_TOKEN_EXPIRE_MINUTES),
+    )
     refresh_token = create_refresh_token(token_data)
 
     return AdminLoginResponse(
@@ -194,7 +209,16 @@ def refresh_token(request: RefreshTokenRequest, db: Session = Depends(get_db)):
         raise credentials_exception
 
     token_data = {"sub": user.id, "role": user.role}
-    access_token = create_access_token(token_data)
+    expires_delta = None
+    if user.role == "admin":
+        admin = db.query(Admin).filter(Admin.user_id == user.id).first()
+        if admin is not None:
+            if payload.get("tv") != admin.token_version:
+                raise credentials_exception
+            token_data["tv"] = admin.token_version
+        expires_delta = timedelta(minutes=settings.ADMIN_ACCESS_TOKEN_EXPIRE_MINUTES)
+
+    access_token = create_access_token(token_data, expires_delta=expires_delta)
     new_refresh_token = create_refresh_token(token_data)
 
     return TokenResponse(access_token=access_token, refresh_token=new_refresh_token)
@@ -204,6 +228,19 @@ def refresh_token(request: RefreshTokenRequest, db: Session = Depends(get_db)):
 def logout(
     request: Optional[LogoutRequest] = Body(default=None),
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    """Logout user (client discards tokens)."""
+    """Logout user and revoke previously issued admin tokens server-side."""
+    if current_user.role == "admin":
+        admin = db.query(Admin).filter(Admin.user_id == current_user.id).first()
+        if admin is not None:
+            try:
+                admin.token_version = (admin.token_version or 1) + 1
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise HTTPException(
+                    status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                    detail="Unable to complete logout right now",
+                )
     return {"message": "Logged out successfully"}

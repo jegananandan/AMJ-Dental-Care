@@ -4,9 +4,13 @@ from typing import List, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jose import JWTError
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_current_user, is_admin_token_version_valid
+from app.core.security import create_pdf_download_token, decode_token
 from app.core.ws import ws_manager
 from app.database.database import get_db
 from app.models.appointment import Appointment, AppointmentDocument
@@ -142,7 +146,14 @@ def create_appointment(
         email_status="pending",
     )
     db.add(appointment)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This time slot is already booked. Please choose another slot.",
+        )
     db.refresh(appointment)
 
     # Generate Confirmation PDF & send confirmation email gracefully (never fail/undo saved appointment)
@@ -193,6 +204,7 @@ def create_appointment(
                 appt_date=appointment.appointment_date.strftime("%d %B %Y"),
                 appt_time=appointment.appointment_time.strftime("%I:%M %p"),
                 pdf_path=pdf_path or None,
+                is_pending=True,
             )
             appointment.email_status = "sent" if sent else "failed"
             appointment.email_error = err_msg
@@ -260,13 +272,76 @@ def get_appointment(
     return d
 
 
-@router.get("/{appointment_id}/pdf")
-def download_appointment_pdf(
+@router.post("/{appointment_id}/pdf-token")
+def create_appointment_pdf_token(
     appointment_id: str,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Download the latest PDF document for a patient's appointment."""
+    """Issue a short-lived (60s), scoped token for downloading a specific appointment PDF."""
+    if current_user.role == "admin":
+        appt = db.query(Appointment).filter(Appointment.id == appointment_id).first()
+    else:
+        profile = _get_patient_profile(current_user, db)
+        appt = (
+            db.query(Appointment)
+            .filter(Appointment.id == appointment_id, Appointment.patient_id == profile.id)
+            .first()
+        )
+    if not appt:
+        raise HTTPException(status_code=404, detail="Appointment not found")
+
+    token = create_pdf_download_token(current_user.id, appointment_id, ttl_seconds=60)
+    return {"download_token": token, "expires_in_seconds": 60}
+
+
+def _resolve_pdf_user(
+    appointment_id: str,
+    download_token: Optional[str],
+    credentials: Optional[HTTPAuthorizationCredentials],
+    db: Session,
+) -> User:
+    if download_token:
+        try:
+            payload = decode_token(download_token)
+            if (
+                payload.get("type") != "pdf_download"
+                or payload.get("appt_id") != appointment_id
+                or not payload.get("sub")
+            ):
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid PDF download token")
+            user = db.query(User).filter(User.id == payload["sub"]).first()
+            if not user:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+            return user
+        except JWTError:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Expired or invalid PDF download token")
+
+    if credentials and credentials.credentials:
+        try:
+            payload = decode_token(credentials.credentials)
+            if payload.get("type") != "access" or not payload.get("sub"):
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid credentials")
+            user = db.query(User).filter(User.id == payload["sub"]).first()
+            if not user or not is_admin_token_version_valid(db, user, payload):
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Could not validate credentials")
+            return user
+        except JWTError:
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Could not validate credentials")
+
+    raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
+
+
+@router.get("/{appointment_id}/pdf")
+def download_appointment_pdf(
+    appointment_id: str,
+    download_token: Optional[str] = Query(None),
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(HTTPBearer(auto_error=False)),
+    db: Session = Depends(get_db),
+):
+    """Download the latest PDF document for an appointment (supports Bearer JWT or scoped download_token)."""
+    current_user = _resolve_pdf_user(appointment_id, download_token, credentials, db)
+
     if current_user.role == "admin":
         appt = db.query(Appointment).filter(Appointment.id == appointment_id).first()
     else:
@@ -285,13 +360,50 @@ def download_appointment_pdf(
         .order_by(AppointmentDocument.generated_at.desc())
         .first()
     )
-    if not doc or not Path(doc.file_path).exists():
+    pdf_path = doc.file_path if doc and doc.file_path and Path(doc.file_path).exists() else ""
+
+    # Regenerate PDF on demand if missing (e.g., after ephemeral cloud restart)
+    if not pdf_path:
+        patient = appt.patient
+        patient_user = patient.user if patient else None
+        patient_name = (patient.full_name if patient and patient.full_name else None) or "Patient"
+        service_name = appt.service.name if appt.service else "Dental Consultation"
+        doctor_name = appt.specialist.full_name if appt.specialist else "Dr. Jayasree"
+        patient_email = (patient_user.email if patient_user else None) or (patient.email if patient else None)
+        patient_mobile = (
+            f"{patient_user.country_code} {patient_user.mobile_number}".strip()
+            if patient_user and patient_user.mobile_number
+            else ""
+        )
+        if appt.status == "rejected":
+            pdf_path = pdf_service.generate_rejection(
+                appt, patient_name, service_name, appt.rejection_reason or "Requested slot unavailable"
+            )
+            doc_type = "rejection"
+        else:
+            pdf_path = pdf_service.generate_confirmation(
+                appointment=appt,
+                patient_name=patient_name,
+                service_name=service_name,
+                specialist_name=doctor_name,
+                patient_dob=patient.dob if patient else None,
+                patient_gender=patient.gender if patient else None,
+                patient_mobile=patient_mobile,
+                patient_email=patient_email,
+                symptoms=appt.patient_notes,
+            )
+            doc_type = "confirmation"
+        if pdf_path:
+            db.add(AppointmentDocument(appointment_id=appt.id, document_type=doc_type, file_path=pdf_path))
+            db.commit()
+
+    if not pdf_path or not Path(pdf_path).exists():
         raise HTTPException(status_code=404, detail="PDF document not available yet")
 
     return FileResponse(
-        path=doc.file_path,
+        path=pdf_path,
         media_type="application/pdf",
-        filename=Path(doc.file_path).name,
+        filename=Path(pdf_path).name,
     )
 
 
@@ -315,6 +427,30 @@ def cancel_appointment(
 
     appt.status = "cancelled"
     db.commit()
+
+    patient_email = current_user.email or profile.email
+    if patient_email:
+        try:
+            patient_name = profile.full_name or patient_email or "Patient"
+            service_name = appt.service.name if appt.service else "Dental Consultation"
+            doctor_name = appt.specialist.full_name if appt.specialist else "Dr. Jayasree"
+            sent, err_msg = email_service.send_appointment_cancellation_email(
+                to_email=patient_email,
+                patient_name=patient_name,
+                appointment_id=appt.id,
+                service_name=service_name,
+                doctor_name=doctor_name,
+                appt_date=appt.appointment_date.strftime("%d %B %Y"),
+                appt_time=appt.appointment_time.strftime("%I:%M %p"),
+                cancelled_by="patient",
+            )
+            appt.email_status = "sent" if sent else "failed"
+            appt.email_error = err_msg
+            db.commit()
+        except Exception as exc:
+            appt.email_status = "failed"
+            appt.email_error = type(exc).__name__
+            db.commit()
 
     admins = db.query(User).filter(User.role == "admin").all()
     for adm in admins:

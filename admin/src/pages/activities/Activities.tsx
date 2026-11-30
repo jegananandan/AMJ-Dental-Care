@@ -7,10 +7,11 @@ import { activityService } from '../../services/activityService';
 import { ClinicActivity } from '../../types';
 import { Modal } from '../../components/ui/Modal';
 import { Loading, EmptyState } from '../../components/ui/Loading';
+import { ErrorState } from '../../components/ui/ErrorState';
 
 export const ActivitiesPage: React.FC = () => {
   const qc = useQueryClient();
-  const { data: activities = [], isLoading } = useQuery<ClinicActivity[]>({
+  const { data: activities = [], isLoading, isError, isFetching, refetch } = useQuery<ClinicActivity[]>({
     queryKey: ['admin-activities'],
     queryFn: async () => {
       const res = await api.get('/admin/activities');
@@ -25,6 +26,8 @@ export const ActivitiesPage: React.FC = () => {
   const [imageUrl, setImageUrl] = useState('');
   const [activityDate, setActivityDate] = useState('');
   const [isPublished, setIsPublished] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<ClinicActivity | null>(null);
 
   const openCreate = () => {
     setEditing(null);
@@ -48,6 +51,8 @@ export const ActivitiesPage: React.FC = () => {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
     try {
       const payload = {
         title,
@@ -65,16 +70,26 @@ export const ActivitiesPage: React.FC = () => {
       }
       setModalOpen(false);
       qc.invalidateQueries({ queryKey: ['admin-activities'] });
-    } catch {
-      toast.error('Failed to save activity');
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Failed to save activity');
+    } finally {
+      setSubmitting(false);
     }
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm('Delete this activity?')) return;
-    await activityService.delete(id);
-    toast.success('Activity deleted');
-    qc.invalidateQueries({ queryKey: ['admin-activities'] });
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || submitting) return;
+    setSubmitting(true);
+    try {
+      await activityService.delete(deleteTarget.id);
+      toast.success('Activity deleted');
+      setDeleteTarget(null);
+      qc.invalidateQueries({ queryKey: ['admin-activities'] });
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Failed to delete activity');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -93,6 +108,14 @@ export const ActivitiesPage: React.FC = () => {
 
       {isLoading ? (
         <Loading />
+      ) : isError ? (
+        <div className="card">
+          <ErrorState
+            title="Unable to load activities"
+            onRetry={() => refetch()}
+            isRetrying={isFetching}
+          />
+        </div>
       ) : activities.length === 0 ? (
         <div className="card"><EmptyState title="No activities yet" /></div>
       ) : (
@@ -113,7 +136,12 @@ export const ActivitiesPage: React.FC = () => {
                 <button type="button" className="btn btn-outline btn-sm" onClick={() => openEdit(act)}>
                   <Edit2 size={13} /> Edit
                 </button>
-                <button type="button" className="btn btn-danger btn-sm" onClick={() => handleDelete(act.id)}>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  aria-label={`Delete ${act.title}`}
+                  onClick={() => setDeleteTarget(act)}
+                >
                   <Trash2 size={13} /> Delete
                 </button>
               </div>
@@ -147,10 +175,32 @@ export const ActivitiesPage: React.FC = () => {
             </label>
           </div>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-            <button type="button" className="btn btn-outline" onClick={() => setModalOpen(false)}>Cancel</button>
-            <button type="submit" className="btn btn-primary">Save Activity</button>
+            <button type="button" className="btn btn-outline" disabled={submitting} onClick={() => setModalOpen(false)}>Cancel</button>
+            <button type="submit" className="btn btn-primary" disabled={submitting}>
+              {submitting ? 'Saving...' : 'Save Activity'}
+            </button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={!!deleteTarget}
+        title="Delete Activity"
+        onClose={() => !submitting && setDeleteTarget(null)}
+        footer={
+          <>
+            <button type="button" className="btn btn-outline" disabled={submitting} onClick={() => setDeleteTarget(null)}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-danger" disabled={submitting} onClick={handleConfirmDelete}>
+              {submitting ? 'Deleting...' : 'Delete Activity'}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>
+          Delete <strong>{deleteTarget?.title}</strong>? This action cannot be undone.
+        </p>
       </Modal>
     </div>
   );

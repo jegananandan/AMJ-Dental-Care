@@ -4,6 +4,7 @@ import toast from 'react-hot-toast';
 import logoSvg from '../../assets/logo.svg';
 import { authService } from '../../services/authService';
 import { useAuthStore } from '../../store/authStore';
+import { getLoginErrorMessage } from '../../utils/errorHelpers';
 
 export const LoginPage: React.FC = () => {
   const [email, setEmail] = useState('');
@@ -26,9 +27,8 @@ export const LoginPage: React.FC = () => {
       setAuth(data.access_token, data.admin);
       toast.success('Welcome back to AMJ Dental Care');
       navigate('/dashboard');
-    } catch (err: any) {
-      const msg = err.response?.data?.detail || 'Invalid email or password';
-      setError(msg);
+    } catch (err: unknown) {
+      setError(getLoginErrorMessage(err));
     } finally {
       setLoading(false);
     }

@@ -6,6 +6,7 @@ import { specialistService } from '../../services/specialistService';
 import { Specialist } from '../../types';
 import { Modal } from '../../components/ui/Modal';
 import { Loading, EmptyState } from '../../components/ui/Loading';
+import { ErrorState } from '../../components/ui/ErrorState';
 
 const SPECIALTY_OPTIONS = [
   'General Dentist',
@@ -20,7 +21,7 @@ const SPECIALTY_OPTIONS = [
 
 export const SpecialistsPage: React.FC = () => {
   const qc = useQueryClient();
-  const { data: specialists = [], isLoading } = useQuery({
+  const { data: specialists = [], isLoading, isError, isFetching, refetch } = useQuery({
     queryKey: ['admin-specialists'],
     queryFn: specialistService.getAll,
   });
@@ -33,6 +34,9 @@ export const SpecialistsPage: React.FC = () => {
   const [description, setDescription] = useState('');
   const [photoUrl, setPhotoUrl] = useState('');
   const [isAvailable, setIsAvailable] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Specialist | null>(null);
 
   const openCreate = () => {
     setEditing(null);
@@ -58,6 +62,8 @@ export const SpecialistsPage: React.FC = () => {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
     try {
       const payload = {
         full_name: fullName,
@@ -78,26 +84,36 @@ export const SpecialistsPage: React.FC = () => {
       qc.invalidateQueries({ queryKey: ['admin-specialists'] });
     } catch (err: any) {
       toast.error(err.response?.data?.detail || 'Failed to save specialist');
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleToggle = async (id: string) => {
+    if (busyId) return;
+    setBusyId(id);
     try {
       await specialistService.toggleAvailability(id);
       qc.invalidateQueries({ queryKey: ['admin-specialists'] });
-    } catch {
-      toast.error('Failed to update availability');
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Failed to update availability');
+    } finally {
+      setBusyId(null);
     }
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm('Remove this specialist?')) return;
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || submitting) return;
+    setSubmitting(true);
     try {
-      await specialistService.delete(id);
+      await specialistService.delete(deleteTarget.id);
       toast.success('Specialist removed');
+      setDeleteTarget(null);
       qc.invalidateQueries({ queryKey: ['admin-specialists'] });
-    } catch {
-      toast.error('Failed to remove specialist');
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Failed to remove specialist');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -117,6 +133,14 @@ export const SpecialistsPage: React.FC = () => {
 
       {isLoading ? (
         <Loading />
+      ) : isError ? (
+        <div className="card">
+          <ErrorState
+            title="Unable to load specialists"
+            onRetry={() => refetch()}
+            isRetrying={isFetching}
+          />
+        </div>
       ) : specialists.length === 0 ? (
         <div className="card"><EmptyState title="No specialists yet" /></div>
       ) : (
@@ -146,10 +170,20 @@ export const SpecialistsPage: React.FC = () => {
                 <button type="button" className="btn btn-outline btn-sm" onClick={() => openEdit(sp)}>
                   <Edit2 size={13} /> Edit
                 </button>
-                <button type="button" className="btn btn-outline btn-sm" onClick={() => handleToggle(sp.id)}>
-                  {sp.is_available ? 'Set Unavailable' : 'Set Available'}
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  disabled={busyId === sp.id}
+                  onClick={() => handleToggle(sp.id)}
+                >
+                  {busyId === sp.id ? 'Updating...' : sp.is_available ? 'Set Unavailable' : 'Set Available'}
                 </button>
-                <button type="button" className="btn btn-danger btn-sm" onClick={() => handleDelete(sp.id)}>
+                <button
+                  type="button"
+                  className="btn btn-danger btn-sm"
+                  aria-label={`Delete ${sp.full_name}`}
+                  onClick={() => setDeleteTarget(sp)}
+                >
                   <Trash2 size={13} />
                 </button>
               </div>
@@ -201,10 +235,32 @@ export const SpecialistsPage: React.FC = () => {
             </label>
           </div>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-            <button type="button" className="btn btn-outline" onClick={() => setModalOpen(false)}>Cancel</button>
-            <button type="submit" className="btn btn-primary">Save Specialist</button>
+            <button type="button" className="btn btn-outline" disabled={submitting} onClick={() => setModalOpen(false)}>Cancel</button>
+            <button type="submit" className="btn btn-primary" disabled={submitting}>
+              {submitting ? 'Saving...' : 'Save Specialist'}
+            </button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={!!deleteTarget}
+        title="Remove Specialist"
+        onClose={() => !submitting && setDeleteTarget(null)}
+        footer={
+          <>
+            <button type="button" className="btn btn-outline" disabled={submitting} onClick={() => setDeleteTarget(null)}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-danger" disabled={submitting} onClick={handleConfirmDelete}>
+              {submitting ? 'Removing...' : 'Remove Specialist'}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>
+          Remove <strong>{deleteTarget?.full_name}</strong>? This action cannot be undone.
+        </p>
       </Modal>
     </div>
   );

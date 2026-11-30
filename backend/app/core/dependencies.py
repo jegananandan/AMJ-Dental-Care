@@ -12,6 +12,18 @@ from app.database.database import get_db
 security = HTTPBearer()
 
 
+def is_admin_token_version_valid(db: Session, user, payload: dict) -> bool:
+    """Verify admin JWT token_version matches DB when an Admin profile exists."""
+    if getattr(user, "role", None) != "admin":
+        return True
+    from app.models.admin import Admin
+
+    admin = db.query(Admin).filter(Admin.user_id == user.id).first()
+    if admin is None:
+        return True
+    return payload.get("tv") == admin.token_version
+
+
 def get_current_user(
     credentials: HTTPAuthorizationCredentials = Depends(security),
     db: Session = Depends(get_db),
@@ -33,7 +45,7 @@ def get_current_user(
         raise credentials_exception
 
     user = db.query(User).filter(User.id == user_id).first()
-    if user is None:
+    if user is None or not is_admin_token_version_valid(db, user, payload):
         raise credentials_exception
     return user
 

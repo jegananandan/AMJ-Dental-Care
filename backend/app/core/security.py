@@ -48,5 +48,16 @@ def create_refresh_token(data: dict[str, Any]) -> str:
     return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 
 
+def create_pdf_download_token(user_id: str, appointment_id: str, ttl_seconds: int = 60) -> str:
+    expire = datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+    to_encode = {
+        "sub": user_id,
+        "appt_id": appointment_id,
+        "type": "pdf_download",
+        "exp": expire,
+    }
+    return jwt.encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+
+
 def decode_token(token: str) -> dict[str, Any]:
     return jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])

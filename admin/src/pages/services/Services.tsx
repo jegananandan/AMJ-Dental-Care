@@ -5,11 +5,12 @@ import toast from 'react-hot-toast';
 import { serviceService } from '../../services/serviceService';
 import { DentalService } from '../../types';
 import { Modal } from '../../components/ui/Modal';
-import { Loading } from '../../components/ui/Loading';
+import { Loading, EmptyState } from '../../components/ui/Loading';
+import { ErrorState } from '../../components/ui/ErrorState';
 
 export const ServicesPage: React.FC = () => {
   const qc = useQueryClient();
-  const { data: services = [], isLoading } = useQuery({
+  const { data: services = [], isLoading, isError, isFetching, refetch } = useQuery({
     queryKey: ['admin-services'],
     queryFn: serviceService.getAll,
   });
@@ -21,6 +22,9 @@ export const ServicesPage: React.FC = () => {
   const [duration, setDuration] = useState(30);
   const [price, setPrice] = useState('');
   const [isAvailable, setIsAvailable] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<DentalService | null>(null);
 
   const openCreate = () => {
     setEditing(null);
@@ -44,6 +48,8 @@ export const ServicesPage: React.FC = () => {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
+    setSubmitting(true);
     try {
       const payload = {
         name,
@@ -63,19 +69,37 @@ export const ServicesPage: React.FC = () => {
       qc.invalidateQueries({ queryKey: ['admin-services'] });
     } catch (err: any) {
       toast.error(err.response?.data?.detail || 'Failed to save service');
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleToggle = async (id: string) => {
-    await serviceService.toggleAvailability(id);
-    qc.invalidateQueries({ queryKey: ['admin-services'] });
+    if (busyId) return;
+    setBusyId(id);
+    try {
+      await serviceService.toggleAvailability(id);
+      qc.invalidateQueries({ queryKey: ['admin-services'] });
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Failed to update service status');
+    } finally {
+      setBusyId(null);
+    }
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm('Delete this service?')) return;
-    await serviceService.delete(id);
-    toast.success('Service deleted');
-    qc.invalidateQueries({ queryKey: ['admin-services'] });
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || submitting) return;
+    setSubmitting(true);
+    try {
+      await serviceService.delete(deleteTarget.id);
+      toast.success('Service deleted');
+      setDeleteTarget(null);
+      qc.invalidateQueries({ queryKey: ['admin-services'] });
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Failed to delete service');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -95,6 +119,14 @@ export const ServicesPage: React.FC = () => {
       <div className="card">
         {isLoading ? (
           <Loading />
+        ) : isError ? (
+          <ErrorState
+            title="Unable to load services"
+            onRetry={() => refetch()}
+            isRetrying={isFetching}
+          />
+        ) : services.length === 0 ? (
+          <EmptyState title="No dental services found" />
         ) : (
           <div className="table-wrap">
             <table className="table">
@@ -128,10 +160,20 @@ export const ServicesPage: React.FC = () => {
                         <button type="button" className="btn btn-outline btn-sm" onClick={() => openEdit(svc)}>
                           <Edit2 size={13} /> Edit
                         </button>
-                        <button type="button" className="btn btn-outline btn-sm" onClick={() => handleToggle(svc.id)}>
-                          {svc.is_available ? 'Deactivate' : 'Activate'}
+                        <button
+                          type="button"
+                          className="btn btn-outline btn-sm"
+                          disabled={busyId === svc.id}
+                          onClick={() => handleToggle(svc.id)}
+                        >
+                          {busyId === svc.id ? 'Updating...' : svc.is_available ? 'Deactivate' : 'Activate'}
                         </button>
-                        <button type="button" className="btn btn-danger btn-sm" onClick={() => handleDelete(svc.id)}>
+                        <button
+                          type="button"
+                          className="btn btn-danger btn-sm"
+                          aria-label={`Delete ${svc.name}`}
+                          onClick={() => setDeleteTarget(svc)}
+                        >
                           <Trash2 size={13} />
                         </button>
                       </div>
@@ -169,10 +211,32 @@ export const ServicesPage: React.FC = () => {
             </label>
           </div>
           <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
-            <button type="button" className="btn btn-outline" onClick={() => setModalOpen(false)}>Cancel</button>
-            <button type="submit" className="btn btn-primary">Save Service</button>
+            <button type="button" className="btn btn-outline" disabled={submitting} onClick={() => setModalOpen(false)}>Cancel</button>
+            <button type="submit" className="btn btn-primary" disabled={submitting}>
+              {submitting ? 'Saving...' : 'Save Service'}
+            </button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={!!deleteTarget}
+        title="Delete Dental Service"
+        onClose={() => !submitting && setDeleteTarget(null)}
+        footer={
+          <>
+            <button type="button" className="btn btn-outline" disabled={submitting} onClick={() => setDeleteTarget(null)}>
+              Cancel
+            </button>
+            <button type="button" className="btn btn-danger" disabled={submitting} onClick={handleConfirmDelete}>
+              {submitting ? 'Deleting...' : 'Delete Service'}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>
+          Delete <strong>{deleteTarget?.name}</strong>? This action cannot be undone.
+        </p>
       </Modal>
     </div>
   );

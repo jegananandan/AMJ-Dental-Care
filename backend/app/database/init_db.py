@@ -162,6 +162,12 @@ def _ensure_schema_updates():
                 conn.execute(text("ALTER TABLE users ADD COLUMN email VARCHAR(255)"))
                 conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_email ON users(email)"))
             logger.info("Added email column to existing users table")
+    if "admins" in tables:
+        admin_cols = {c["name"] for c in inspector.get_columns("admins")}
+        if "token_version" not in admin_cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE admins ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1"))
+            logger.info("Added token_version column to existing admins table")
     if "appointments" in tables:
         appt_cols = {c["name"] for c in inspector.get_columns("appointments")}
         with engine.begin() as conn:
@@ -169,6 +175,32 @@ def _ensure_schema_updates():
                 conn.execute(text("ALTER TABLE appointments ADD COLUMN email_status VARCHAR(20) DEFAULT 'pending'"))
             if "email_error" not in appt_cols:
                 conn.execute(text("ALTER TABLE appointments ADD COLUMN email_error TEXT"))
+
+            # Check for existing active slot duplicates before creating partial unique index
+            dup_count = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM ("
+                    "  SELECT appointment_date, appointment_time, COALESCE(specialist_id, '__unassigned__') "
+                    "  FROM appointments "
+                    "  WHERE status IN ('pending', 'approved', 'rescheduled') "
+                    "  GROUP BY appointment_date, appointment_time, COALESCE(specialist_id, '__unassigned__') "
+                    "  HAVING COUNT(*) > 1"
+                    ") AS dups"
+                )
+            ).scalar()
+            if dup_count and dup_count > 0:
+                logger.warning(
+                    "Detected %s conflicting active slot group(s); skipping uq_active_appointment_slot creation to preserve existing data.",
+                    dup_count,
+                )
+            else:
+                conn.execute(
+                    text(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_active_appointment_slot "
+                        "ON appointments (appointment_date, appointment_time, COALESCE(specialist_id, '__unassigned__')) "
+                        "WHERE status IN ('pending', 'approved', 'rescheduled')"
+                    )
+                )
 
 
 def init_db():

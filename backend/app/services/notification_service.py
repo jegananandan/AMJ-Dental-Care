@@ -66,5 +66,14 @@ class NotificationService:
             appointment_id=appointment_id,
         )
 
+    def notify_appointment_cancelled(self, db: Session, user_id: str, appointment_id: str, date: str, time: str):
+        self.create_notification(
+            db, user_id,
+            title="Appointment Cancelled",
+            message=f"Your appointment on {date} at {time} was cancelled by the clinic.",
+            notification_type="appointment",
+            appointment_id=appointment_id,
+        )
+
 
 notification_service = NotificationService()

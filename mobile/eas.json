@@ -17,7 +17,7 @@
     "preview": {
       "distribution": "internal",
       "env": {
-        "EXPO_PUBLIC_API_URL": "http://10.130.26.176:8000"
+        "EXPO_PUBLIC_API_URL": "https://amj-dental-care.onrender.com"
       },
       "android": {
         "buildType": "apk"

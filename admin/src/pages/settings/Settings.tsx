@@ -4,10 +4,11 @@ import toast from 'react-hot-toast';
 import { settingsService } from '../../services/settingsService';
 import { ClinicSettings } from '../../types';
 import { Loading } from '../../components/ui/Loading';
+import { ErrorState } from '../../components/ui/ErrorState';
 
 export const SettingsPage: React.FC = () => {
   const qc = useQueryClient();
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, isFetching, refetch } = useQuery({
     queryKey: ['admin-clinic-settings'],
     queryFn: settingsService.get,
   });
@@ -52,6 +53,17 @@ export const SettingsPage: React.FC = () => {
   };
 
   if (isLoading) return <Loading />;
+  if (isError) {
+    return (
+      <div className="card">
+        <ErrorState
+          title="Unable to load clinic settings"
+          onRetry={() => refetch()}
+          isRetrying={isFetching}
+        />
+      </div>
+    );
+  }
 
   return (
     <div>
@@ -84,7 +96,7 @@ export const SettingsPage: React.FC = () => {
               onChange={(e) => setForm({ ...form, address: e.target.value })}
             />
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+          <div className="form-grid-2">
             <div className="form-group">
               <label className="form-label">Phone Number</label>
               <input
@@ -102,7 +114,7 @@ export const SettingsPage: React.FC = () => {
               />
             </div>
           </div>
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+          <div className="form-grid-2">
             <div className="form-group">
               <label className="form-label">Email</label>
               <input

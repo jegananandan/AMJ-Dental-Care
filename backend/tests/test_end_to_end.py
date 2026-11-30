@@ -319,17 +319,60 @@ def test_email_otp_smtp_cooldown_expiry_and_confirmation_pdf_email(client):
         appt = book_res.json()
         assert appt["email_status"] == "sent"
 
-        # Verify Brevo API call & Base64-encoded PDF attachment
+        # Verify Brevo API call & Base64-encoded PDF attachment for pending booking
         conf_call = mock_http_client.post.call_args
         assert conf_call.args[0] == "https://api.brevo.com/v3/smtp/email"
         conf_payload = conf_call.kwargs["json"]
-        assert conf_payload["subject"] == "Appointment Confirmation – AMJ Dental Care"
+        assert conf_payload["subject"] == "Appointment Request Received – AMJ Dental Care"
+        assert "pending" in conf_payload["textContent"].lower()
         assert conf_payload["to"] == [{"email": "patient.email@example.com"}]
         attachments = conf_payload["attachment"]
         assert len(attachments) == 1
         assert attachments[0]["name"].endswith(".pdf")
         decoded_pdf = base64.b64decode(attachments[0]["content"])
         assert decoded_pdf[:4] == b"%PDF"
+
+        # 5b. Admin Approve -> sends Confirmed email with PDF
+        adm_tokens = client.post(
+            "/auth/admin/login",
+            json={"email": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD},
+        ).json()
+        a_headers = {"Authorization": f"Bearer {adm_tokens['access_token']}"}
+
+        mock_http_client.post.reset_mock()
+        app_res = client.post(f"/admin/appointments/{appt['id']}/approve", json={}, headers=a_headers)
+        assert app_res.status_code == 200
+        app_payload = mock_http_client.post.call_args.kwargs["json"]
+        assert app_payload["subject"] == "Appointment Confirmed – AMJ Dental Care"
+        assert "confirmed" in app_payload["textContent"].lower()
+        assert len(app_payload["attachment"]) == 1
+
+        # 5c. Admin Reschedule -> sends Reschedule email with old & new slot + PDF
+        mock_http_client.post.reset_mock()
+        new_date = _next_open_date(6)
+        resched_res = client.post(
+            f"/admin/appointments/{appt['id']}/reschedule",
+            json={"new_date": new_date, "new_time": "17:30:00", "reason": "Doctor schedule update"},
+            headers=a_headers,
+        )
+        assert resched_res.status_code == 200
+        resched_payload = mock_http_client.post.call_args.kwargs["json"]
+        assert resched_payload["subject"] == "Appointment Rescheduled – AMJ Dental Care"
+        assert "5:30 PM" in resched_payload["textContent"]
+        assert len(resched_payload["attachment"]) == 1
+
+        # 5d. Admin Reject -> sends Rejection email with reason + PDF
+        mock_http_client.post.reset_mock()
+        rej_res = client.post(
+            f"/admin/appointments/{appt['id']}/reject",
+            json={"reason": "Clinic maintenance"},
+            headers=a_headers,
+        )
+        assert rej_res.status_code == 200
+        rej_payload = mock_http_client.post.call_args.kwargs["json"]
+        assert rej_payload["subject"] == "Appointment Update – AMJ Dental Care"
+        assert "Clinic maintenance" in rej_payload["textContent"]
+        assert len(rej_payload["attachment"]) == 1
 
         # Verify no duplicate PatientProfile was created
         db = TestingSessionLocal()
@@ -341,7 +384,7 @@ def test_email_otp_smtp_cooldown_expiry_and_confirmation_pdf_email(client):
         finally:
             db.close()
 
-        # 6. Email failure must NOT undo or duplicate the saved appointment; admin can resend
+        # 6. Email failure must NOT undo or duplicate the saved appointment; admin can resend even if PDF missing on disk
         mock_http_client.post.side_effect = RuntimeError("Brevo unreachable")
         fail_book = client.post(
             "/appointments",
@@ -362,13 +405,20 @@ def test_email_otp_smtp_cooldown_expiry_and_confirmation_pdf_email(client):
         failed_appt = fail_book.json()
         assert failed_appt["email_status"] == "failed"
 
-        # Admin resend confirmation email succeeds once Brevo recovers
+        # Simulate ephemeral disk wipe: delete stored PDF before admin resend
+        from pathlib import Path
+        from app.models.appointment import AppointmentDocument
+        db = TestingSessionLocal()
+        try:
+            doc = db.query(AppointmentDocument).filter(AppointmentDocument.appointment_id == failed_appt["id"]).first()
+            if doc and doc.file_path and Path(doc.file_path).exists():
+                Path(doc.file_path).unlink()
+        finally:
+            db.close()
+
+        # Admin resend confirmation email regenerates missing PDF and succeeds once Brevo recovers
         mock_http_client.post.side_effect = None
-        adm_tokens = client.post(
-            "/auth/admin/login",
-            json={"email": settings.ADMIN_EMAIL, "password": settings.ADMIN_PASSWORD},
-        ).json()
-        a_headers = {"Authorization": f"Bearer {adm_tokens['access_token']}"}
+        mock_http_client.post.reset_mock()
         resend = client.post(
             f"/admin/appointments/{failed_appt['id']}/resend-confirmation-email",
             headers=a_headers,
@@ -376,3 +426,34 @@ def test_email_otp_smtp_cooldown_expiry_and_confirmation_pdf_email(client):
         assert resend.status_code == 200
         assert resend.json()["success"] is True
         assert resend.json()["email_status"] == "sent"
+        resend_payload = mock_http_client.post.call_args.kwargs["json"]
+        assert len(resend_payload["attachment"]) == 1
+        assert base64.b64decode(resend_payload["attachment"][0]["content"])[:4] == b"%PDF"
+
+        # 7. Admin Cancel & Patient Cancel both send cancellation emails
+        mock_http_client.post.reset_mock()
+        adm_cancel = client.post(f"/admin/appointments/{failed_appt['id']}/cancel", headers=a_headers)
+        assert adm_cancel.status_code == 200
+        assert mock_http_client.post.call_args.kwargs["json"]["subject"] == "Appointment Cancelled – AMJ Dental Care"
+
+        # Duplicate admin cancel should NOT send a second email
+        mock_http_client.post.reset_mock()
+        adm_cancel_dup = client.post(f"/admin/appointments/{failed_appt['id']}/cancel", headers=a_headers)
+        assert adm_cancel_dup.status_code == 200
+        mock_http_client.post.assert_not_called()
+
+        # Patient cancel
+        book3 = client.post(
+            "/appointments",
+            json={
+                "service_id": services[0]["id"],
+                "specialist_id": specialists[0]["id"],
+                "appointment_date": target_date,
+                "appointment_time": "18:00:00",
+            },
+            headers=p_headers,
+        ).json()
+        mock_http_client.post.reset_mock()
+        pat_cancel = client.delete(f"/appointments/{book3['id']}", headers=p_headers)
+        assert pat_cancel.status_code == 204
+        assert mock_http_client.post.call_args.kwargs["json"]["subject"] == "Appointment Cancelled – AMJ Dental Care"

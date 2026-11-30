@@ -54,6 +54,13 @@ export const appointmentService = {
     await api.post(`/admin/appointments/${id}/retry-notification`);
   },
 
+  resendConfirmationEmail: async (
+    id: string
+  ): Promise<{ message: string; success: boolean; email_status: string }> => {
+    const response = await api.post(`/admin/appointments/${id}/resend-confirmation-email`);
+    return response.data;
+  },
+
   complete: async (id: string): Promise<void> => {
     await api.post(`/admin/appointments/${id}/complete`);
   },

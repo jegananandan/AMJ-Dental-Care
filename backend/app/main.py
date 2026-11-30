@@ -1,12 +1,18 @@
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from jose import JWTError
 
 from app.core.config import settings
+from app.core.dependencies import is_admin_token_version_valid
+from app.core.security import decode_token
 from app.core.ws import ws_manager
+from app.database.database import SessionLocal
 from app.database.init_db import init_db
+from app.models.user import User
 from app.routes import (
     activities,
     admin,
@@ -35,13 +41,14 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-origins = [o.strip() for o in settings.CORS_ORIGINS.split(",") if o.strip()]
+origins = [o for o in settings.cors_origins_list if o != "*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=origins if not settings.DEV_MODE else ["*"],
+    allow_origins=origins,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$" if settings.DEV_MODE else None,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
 )
 
 # Mount routers
@@ -69,9 +76,49 @@ def health_check():
 
 @app.websocket("/ws/admin")
 async def admin_websocket(websocket: WebSocket):
-    await ws_manager.connect(websocket)
+    await websocket.accept()
     try:
+        auth_msg = await asyncio.wait_for(websocket.receive_json(), timeout=5.0)
+    except Exception:
+        await websocket.close(code=1008)
+        return
+
+    if not isinstance(auth_msg, dict) or auth_msg.get("type") != "auth":
+        await websocket.close(code=1008)
+        return
+
+    token = auth_msg.get("token")
+    if not token or not isinstance(token, str):
+        await websocket.close(code=1008)
+        return
+
+    try:
+        payload = decode_token(token)
+        user_id = payload.get("sub")
+        token_type = payload.get("type")
+        role = payload.get("role")
+        if not user_id or token_type != "access" or role != "admin":
+            await websocket.close(code=1008)
+            return
+    except JWTError:
+        await websocket.close(code=1008)
+        return
+
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == user_id, User.role == "admin").first()
+        if not user or not is_admin_token_version_valid(db, user, payload):
+            await websocket.close(code=1008)
+            return
+    finally:
+        db.close()
+
+    ws_manager.register_authenticated(websocket)
+    try:
+        await websocket.send_json({"type": "auth_ok"})
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
+        ws_manager.disconnect(websocket)
+    except Exception:
         ws_manager.disconnect(websocket)

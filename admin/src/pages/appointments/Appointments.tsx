@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, Download, Eye, RefreshCw, X } from 'lucide-react';
+import { Check, Download, Eye, Mail, RefreshCw, X } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { appointmentService } from '../../services/appointmentService';
 import { specialistService } from '../../services/specialistService';
@@ -8,6 +8,7 @@ import { Appointment } from '../../types';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { Modal } from '../../components/ui/Modal';
 import { Loading, EmptyState } from '../../components/ui/Loading';
+import { ErrorState } from '../../components/ui/ErrorState';
 import { useAuthStore } from '../../store/authStore';
 
 export const AppointmentsPage: React.FC = () => {
@@ -32,8 +33,17 @@ export const AppointmentsPage: React.FC = () => {
   const [newTime, setNewTime] = useState('09:00');
   const [rescheduleReason, setRescheduleReason] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [resendingEmail, setResendingEmail] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<{
+    id: string;
+    action: 'complete' | 'noShow' | 'cancel';
+    title: string;
+    message: string;
+    confirmLabel: string;
+    buttonClass: string;
+  } | null>(null);
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, isFetching, refetch } = useQuery({
     queryKey: ['admin-appointments', search, statusFilter, dateFilter, specialistFilter, page],
     queryFn: () =>
       appointmentService.getAll({
@@ -114,15 +124,39 @@ export const AppointmentsPage: React.FC = () => {
   };
 
   const handleStatusAction = async (id: string, action: 'complete' | 'noShow' | 'cancel') => {
+    setSubmitting(true);
     try {
       if (action === 'complete') await appointmentService.complete(id);
       if (action === 'noShow') await appointmentService.noShow(id);
       if (action === 'cancel') await appointmentService.cancel(id);
       toast.success('Appointment updated');
       refreshAll();
+      setConfirmAction(null);
       setSelected(null);
     } catch (err: any) {
       toast.error(err.response?.data?.detail || 'Action failed');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleResendEmail = async (id: string) => {
+    if (resendingEmail) return;
+    setResendingEmail(true);
+    try {
+      const res = await appointmentService.resendConfirmationEmail(id);
+      if (res.success) {
+        toast.success('Confirmation email sent');
+      } else {
+        toast.error('Email delivery failed. Please check the status details.');
+      }
+      refreshAll();
+      const updated = await appointmentService.getById(id);
+      setSelected(updated);
+    } catch (err: any) {
+      toast.error(err.response?.data?.detail || 'Failed to resend confirmation email');
+    } finally {
+      setResendingEmail(false);
     }
   };
 
@@ -242,6 +276,12 @@ export const AppointmentsPage: React.FC = () => {
 
         {isLoading ? (
           <Loading text="Loading appointments..." />
+        ) : isError ? (
+          <ErrorState
+            title="Unable to load appointments"
+            onRetry={() => refetch()}
+            isRetrying={isFetching}
+          />
         ) : !data || data.items.length === 0 ? (
           <EmptyState title="No appointments found" subtitle="Try adjusting your filters." />
         ) : (
@@ -309,7 +349,7 @@ export const AppointmentsPage: React.FC = () => {
                               <X size={14} /> Reject
                             </button>
                           )}
-                          {appt.status !== 'cancelled' && appt.status !== 'completed' && (
+                          {['pending', 'approved', 'rescheduled'].includes(appt.status) && (
                             <button
                               type="button"
                               className="btn btn-cyan btn-sm"
@@ -490,6 +530,33 @@ export const AppointmentsPage: React.FC = () => {
             {selected.rejection_reason && <div><strong>Rejection Reason:</strong> {selected.rejection_reason}</div>}
 
             <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
+              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                <div style={{ fontWeight: 600 }}>Email Notification</div>
+                <span
+                  className={`badge ${
+                    selected.email_status === 'sent'
+                      ? 'badge-approved'
+                      : selected.email_status === 'failed'
+                        ? 'badge-rejected'
+                        : 'badge-pending'
+                  }`}
+                >
+                  {(selected.email_status || 'pending').toUpperCase()}
+                </span>
+              </div>
+              {selected.email_error && (
+                <div style={{ fontSize: 12.5, color: 'var(--error)', marginTop: 6 }}>
+                  {selected.email_error}
+                </div>
+              )}
+              {!['pending', 'approved'].includes(selected.status) && (
+                <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 6 }}>
+                  Resend is only available for pending or approved confirmation emails.
+                </div>
+              )}
+            </div>
+
+            <div style={{ borderTop: '1px solid var(--border)', paddingTop: 12 }}>
               <div style={{ fontWeight: 600, marginBottom: 6 }}>WhatsApp Notification Log</div>
               {(!selected.whatsapp_logs || selected.whatsapp_logs.length === 0) ? (
                 <div style={{ fontSize: 13, color: 'var(--text-secondary)' }}>No WhatsApp messages logged yet.</div>
@@ -511,6 +578,16 @@ export const AppointmentsPage: React.FC = () => {
               >
                 <Download size={14} /> Download PDF
               </button>
+              {['pending', 'approved'].includes(selected.status) && (
+                <button
+                  type="button"
+                  className="btn btn-outline btn-sm"
+                  disabled={resendingEmail}
+                  onClick={() => handleResendEmail(selected.id)}
+                >
+                  <Mail size={14} /> {resendingEmail ? 'Sending...' : 'Resend Email'}
+                </button>
+              )}
               <button
                 type="button"
                 className="btn btn-outline btn-sm"
@@ -518,29 +595,56 @@ export const AppointmentsPage: React.FC = () => {
               >
                 <RefreshCw size={14} /> Retry WhatsApp
               </button>
-              {selected.status === 'approved' && (
+              {['approved', 'rescheduled'].includes(selected.status) && (
                 <>
                   <button
                     type="button"
                     className="btn btn-success btn-sm"
-                    onClick={() => handleStatusAction(selected.id, 'complete')}
+                    onClick={() =>
+                      setConfirmAction({
+                        id: selected.id,
+                        action: 'complete',
+                        title: 'Mark Appointment Completed',
+                        message: `Mark ${selected.patient?.full_name || 'this patient'}'s appointment on ${selected.appointment_date} as completed?`,
+                        confirmLabel: 'Mark Completed',
+                        buttonClass: 'btn-success',
+                      })
+                    }
                   >
                     Mark Completed
                   </button>
                   <button
                     type="button"
                     className="btn btn-danger btn-sm"
-                    onClick={() => handleStatusAction(selected.id, 'noShow')}
+                    onClick={() =>
+                      setConfirmAction({
+                        id: selected.id,
+                        action: 'noShow',
+                        title: 'Mark Appointment No-Show',
+                        message: `Mark ${selected.patient?.full_name || 'this patient'}'s appointment on ${selected.appointment_date} as a no-show?`,
+                        confirmLabel: 'Mark No-Show',
+                        buttonClass: 'btn-danger',
+                      })
+                    }
                   >
                     Mark No-Show
                   </button>
                 </>
               )}
-              {selected.status !== 'cancelled' && selected.status !== 'completed' && (
+              {['pending', 'approved', 'rescheduled'].includes(selected.status) && (
                 <button
                   type="button"
                   className="btn btn-outline btn-sm"
-                  onClick={() => handleStatusAction(selected.id, 'cancel')}
+                  onClick={() =>
+                    setConfirmAction({
+                      id: selected.id,
+                      action: 'cancel',
+                      title: 'Cancel Appointment',
+                      message: `Cancel ${selected.patient?.full_name || 'this patient'}'s appointment on ${selected.appointment_date}? This will notify the patient.`,
+                      confirmLabel: 'Confirm Cancellation',
+                      buttonClass: 'btn-danger',
+                    })
+                  }
                 >
                   Cancel
                 </button>
@@ -548,6 +652,35 @@ export const AppointmentsPage: React.FC = () => {
             </div>
           </div>
         )}
+      </Modal>
+
+      {/* Confirmation Modal for Status Changes */}
+      <Modal
+        open={!!confirmAction}
+        title={confirmAction?.title || 'Confirm Action'}
+        onClose={() => !submitting && setConfirmAction(null)}
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn btn-outline"
+              disabled={submitting}
+              onClick={() => setConfirmAction(null)}
+            >
+              Keep Current Status
+            </button>
+            <button
+              type="button"
+              className={`btn ${confirmAction?.buttonClass || 'btn-primary'}`}
+              disabled={submitting}
+              onClick={() => confirmAction && handleStatusAction(confirmAction.id, confirmAction.action)}
+            >
+              {submitting ? 'Updating...' : confirmAction?.confirmLabel || 'Confirm'}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0 }}>{confirmAction?.message}</p>
       </Modal>
     </div>
   );

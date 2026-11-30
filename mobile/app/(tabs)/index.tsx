@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   RefreshControl,
   ScrollView,
@@ -8,7 +8,7 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import api from '../../services/api';
 import { Colors } from '../../constants/colors';
@@ -17,16 +17,34 @@ import { Button } from '../../components/ui/Button';
 import { Card } from '../../components/ui/Card';
 import { StatusBadge } from '../../components/ui/StatusBadge';
 import { useAuthStore } from '../../store/authStore';
-import { Appointment, DentalService, Specialist } from '../../types';
+import { useNotificationStore } from '../../store/notificationStore';
+import { Appointment, DentalService, NotificationItem, Specialist } from '../../types';
+import { countUnreadNotifications } from '../../utils/notificationHelpers';
 import { formatTime12h } from '../../utils/timeFormat';
 
 export default function HomeScreen() {
   const router = useRouter();
   const user = useAuthStore((s) => s.user);
+  const unreadCount = useNotificationStore((s) => s.unreadCount);
+  const setUnreadCount = useNotificationStore((s) => s.setUnreadCount);
   const [services, setServices] = useState<DentalService[]>([]);
   const [specialists, setSpecialists] = useState<Specialist[]>([]);
   const [upcoming, setUpcoming] = useState<Appointment | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const unreadFetchRef = useRef(false);
+
+  const refreshUnreadCount = useCallback(async () => {
+    if (unreadFetchRef.current) return;
+    unreadFetchRef.current = true;
+    try {
+      const res = await api.get<NotificationItem[]>('/notifications');
+      setUnreadCount(countUnreadNotifications(res.data));
+    } catch {
+      // keep previous count if offline
+    } finally {
+      unreadFetchRef.current = false;
+    }
+  }, [setUnreadCount]);
 
   const loadData = useCallback(async () => {
     try {
@@ -44,11 +62,18 @@ export default function HomeScreen() {
     } catch {
       // silent fallback on home
     }
-  }, []);
+    await refreshUnreadCount();
+  }, [refreshUnreadCount]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useFocusEffect(
+    useCallback(() => {
+      refreshUnreadCount();
+    }, [refreshUnreadCount])
+  );
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -74,8 +99,17 @@ export default function HomeScreen() {
             </View>
           </View>
           <View style={styles.headerIcons}>
-            <TouchableOpacity style={styles.iconBtn} onPress={() => router.push('/(tabs)/appointments')}>
+            <TouchableOpacity
+              style={styles.iconBtn}
+              onPress={() => router.push('/notifications' as any)}
+              accessibilityLabel="Notifications"
+            >
               <Ionicons name="notifications-outline" size={20} color={Colors.primaryNavy} />
+              {unreadCount > 0 && (
+                <View style={styles.badge}>
+                  <Text style={styles.badgeText}>{unreadCount > 99 ? '99+' : unreadCount}</Text>
+                </View>
+              )}
             </TouchableOpacity>
             <TouchableOpacity style={styles.iconBtn} onPress={() => router.push('/(tabs)/profile')}>
               <Ionicons name="person-outline" size={20} color={Colors.primaryNavy} />
@@ -226,6 +260,26 @@ const styles = StyleSheet.create({
     borderColor: Colors.border,
     alignItems: 'center',
     justifyContent: 'center',
+    position: 'relative',
+  },
+  badge: {
+    position: 'absolute',
+    top: -4,
+    right: -4,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    backgroundColor: Colors.error,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 4,
+    borderWidth: 1.5,
+    borderColor: Colors.white,
+  },
+  badgeText: {
+    color: Colors.white,
+    fontSize: 10,
+    fontWeight: '800',
   },
   hero: {
     backgroundColor: Colors.primaryNavy,

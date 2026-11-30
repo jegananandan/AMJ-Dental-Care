@@ -100,3 +100,14 @@ export interface ClinicSettings {
   emergency_contact?: string | null;
   timezone: string;
 }
+
+export interface NotificationItem {
+  id: string;
+  user_id: string;
+  title: string;
+  message: string;
+  type: string;
+  related_appointment_id?: string | null;
+  is_read: boolean;
+  created_at: string;
+}

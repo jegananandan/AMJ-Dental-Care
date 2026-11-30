@@ -109,7 +109,7 @@ export const DashboardPage: React.FC = () => {
         })}
       </div>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '2fr 1fr', gap: 16 }}>
+      <div className="dashboard-split">
         <div className="card">
           <h3 style={{ fontSize: 16, marginBottom: 14 }}>Recent Appointment Requests</h3>
           {data.recent_appointments.length === 0 ? (
@@ -130,7 +130,16 @@ export const DashboardPage: React.FC = () => {
                     <tr
                       key={appt.id}
                       style={{ cursor: 'pointer' }}
+                      tabIndex={0}
+                      role="button"
+                      aria-label={`View appointment for ${appt.patient?.full_name || 'Patient'}`}
                       onClick={() => navigate('/appointments')}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          navigate('/appointments');
+                        }
+                      }}
                     >
                       <td>
                         <div style={{ fontWeight: 600 }}>{appt.patient?.full_name || 'Patient'}</div>

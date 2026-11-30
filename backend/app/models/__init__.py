@@ -1,7 +1,7 @@
 # Import all models to ensure they are registered with SQLAlchemy
 from app.models.user import User, OTPVerification
 from app.models.patient import PatientProfile
-from app.models.admin import Admin
+from app.models.admin import Admin, AdminLoginAttempt
 from app.models.specialist import Specialist
 from app.models.service import DentalService
 from app.models.appointment import Appointment, AppointmentDocument
@@ -16,6 +16,7 @@ __all__ = [
     "OTPVerification",
     "PatientProfile",
     "Admin",
+    "AdminLoginAttempt",
     "Specialist",
     "DentalService",
     "Appointment",

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   Bell,
   Calendar,
@@ -34,34 +35,62 @@ const NAV_ITEMS = [
 
 export const AdminLayout: React.FC = () => {
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const { admin, logout } = useAuthStore();
+  const { admin, token, logout } = useAuthStore();
   const { unreadCount, setUnreadCount, incrementUnread } = useNotificationStore();
   const navigate = useNavigate();
   const location = useLocation();
+  const qc = useQueryClient();
 
   useEffect(() => {
+    if (!token) return;
+
+    authService.getMe().catch(() => {});
     notificationService.getUnreadCount().then(setUnreadCount).catch(() => {});
 
     const apiUrl = import.meta.env.VITE_API_URL || 'http://localhost:8000';
     const wsUrl = apiUrl.replace(/^http/, 'ws') + '/ws/admin';
     let ws: WebSocket | null = null;
     let closed = false;
+    let invalidateTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleCacheRefresh = () => {
+      if (invalidateTimer) return;
+      invalidateTimer = setTimeout(() => {
+        invalidateTimer = null;
+        qc.invalidateQueries({ queryKey: ['admin-appointments'] });
+        qc.invalidateQueries({ queryKey: ['admin-dashboard-stats'] });
+        qc.invalidateQueries({ queryKey: ['admin-notifications'] });
+      }, 400);
+    };
 
     const connect = () => {
       if (closed) return;
       try {
         ws = new WebSocket(wsUrl);
+        ws.onopen = () => {
+          ws?.send(JSON.stringify({ type: 'auth', token }));
+        };
         ws.onmessage = (event) => {
           try {
             const payload = JSON.parse(event.data);
+            if (payload.type === 'auth_ok') return;
             incrementUnread();
             toast(payload.title || 'New clinic notification', { icon: '🔔' });
+            scheduleCacheRefresh();
           } catch {
             // ignore non-json frames
           }
         };
-        ws.onclose = () => {
-          if (!closed) setTimeout(connect, 5000);
+        ws.onclose = (event) => {
+          if (closed) return;
+          if (event.code === 1008) {
+            // Expired or invalid WS auth token: notify and log out cleanly without looping
+            toast.error('Session expired. Please sign in again.');
+            logout();
+            navigate('/login', { replace: true });
+            return;
+          }
+          setTimeout(connect, 5000);
         };
       } catch {
         // ignore ws errors
@@ -71,9 +100,10 @@ export const AdminLayout: React.FC = () => {
     connect();
     return () => {
       closed = true;
+      if (invalidateTimer) clearTimeout(invalidateTimer);
       ws?.close();
     };
-  }, [setUnreadCount, incrementUnread]);
+  }, [token, setUnreadCount, incrementUnread, qc, logout, navigate]);
 
   const handleLogout = async () => {
     try {
@@ -124,6 +154,14 @@ export const AdminLayout: React.FC = () => {
         </div>
       </aside>
 
+      {sidebarOpen && (
+        <div
+          className="sidebar-backdrop"
+          onClick={() => setSidebarOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
       <div className="main-area">
         <header className="topbar">
           <div className="topbar-left">
@@ -132,6 +170,7 @@ export const AdminLayout: React.FC = () => {
               className="menu-toggle"
               onClick={() => setSidebarOpen((v) => !v)}
               aria-label="Toggle Menu"
+              aria-expanded={sidebarOpen}
             >
               <Menu size={20} />
             </button>

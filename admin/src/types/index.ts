@@ -80,6 +80,8 @@ export interface Appointment {
   created_at: string;
   approved_at?: string;
   approved_by?: string;
+  email_status?: 'pending' | 'sent' | 'failed' | 'skipped' | string;
+  email_error?: string | null;
   patient?: Patient;
   specialist?: Specialist;
   service?: DentalService;

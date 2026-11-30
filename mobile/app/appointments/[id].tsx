@@ -17,6 +17,7 @@ export default function AppointmentDetailScreen() {
   const router = useRouter();
   const [appt, setAppt] = useState<Appointment | null>(null);
   const [loading, setLoading] = useState(true);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [error, setError] = useState('');
 
   const load = async () => {
@@ -53,6 +54,22 @@ export default function AppointmentDetailScreen() {
         },
       },
     ]);
+  };
+
+  const handleDownloadPdf = async () => {
+    if (!appt) return;
+    setDownloadingPdf(true);
+    try {
+      const res = await api.post<{ download_token: string }>(`/appointments/${appt.id}/pdf-token`);
+      const url = `${API_BASE_URL}/appointments/${appt.id}/pdf?download_token=${encodeURIComponent(
+        res.data.download_token
+      )}`;
+      await Linking.openURL(url);
+    } catch {
+      Alert.alert('Error', 'Unable to download clinic PDF right now.');
+    } finally {
+      setDownloadingPdf(false);
+    }
   };
 
   if (loading) return <LoadingView />;
@@ -92,7 +109,8 @@ export default function AppointmentDetailScreen() {
           <Button
             title="Download Clinic PDF"
             variant="secondary"
-            onPress={() => Linking.openURL(`${API_BASE_URL}/appointments/${appt.id}/pdf`)}
+            loading={downloadingPdf}
+            onPress={handleDownloadPdf}
           />
         )}
 

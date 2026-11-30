@@ -1,10 +1,14 @@
 import json
+import logging
 import math
 from datetime import date, datetime, time, timezone
+from pathlib import Path
 from typing import Any, List, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel
+from sqlalchemy import or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
 from app.core.dependencies import get_current_admin
@@ -27,6 +31,7 @@ from app.services.whatsapp_service import whatsapp_service
 from app.utils.timezone import today_ist
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
+logger = logging.getLogger(__name__)
 
 
 def _log_audit(db: Session, user_id: str, action: str, entity_type: str, entity_id: str, details: dict):
@@ -41,7 +46,26 @@ def _log_audit(db: Session, user_id: str, action: str, entity_type: str, entity_
     )
 
 
-def _serialize_appointment(appt: Appointment) -> dict:
+def _sanitize_email_error(raw: Optional[str]) -> Optional[str]:
+    """Return a safe, user-facing email error summary without provider internals or PII."""
+    if not raw:
+        return None
+    allowed_exact = {
+        "No patient email on record.",
+        "Email service timed out. Please try again.",
+        "Unable to reach email service. Please try again.",
+        "Unable to send email. Please try again.",
+        "Email OTP service is not configured.",
+        "Email service is not configured.",
+    }
+    if raw in allowed_exact:
+        return raw
+    if raw.startswith("Email delivery failed (HTTP ") and raw.endswith(")."):
+        return raw
+    return "Email delivery failed. Please try again."
+
+
+def _serialize_appointment(appt: Appointment, include_patient_pii: bool = False) -> dict:
     patient_dict = None
     if appt.patient:
         u = appt.patient.user
@@ -49,13 +73,18 @@ def _serialize_appointment(appt: Appointment) -> dict:
             "id": appt.patient.id,
             "user_id": appt.patient.user_id,
             "full_name": appt.patient.full_name or "Patient",
-            "email": appt.patient.email,
             "mobile_number": f"{u.country_code}{u.mobile_number}" if u else "",
-            "dob": str(appt.patient.dob) if appt.patient.dob else None,
-            "gender": appt.patient.gender,
-            "address": appt.patient.address,
             "created_at": appt.patient.created_at.isoformat() if appt.patient.created_at else None,
         }
+        if include_patient_pii:
+            patient_dict.update(
+                {
+                    "email": appt.patient.email,
+                    "dob": str(appt.patient.dob) if appt.patient.dob else None,
+                    "gender": appt.patient.gender,
+                    "address": appt.patient.address,
+                }
+            )
     specialist_dict = None
     if appt.specialist:
         specialist_dict = {
@@ -106,6 +135,8 @@ def _serialize_appointment(appt: Appointment) -> dict:
         "patient_name": appt.patient.full_name if appt.patient else None,
         "specialist_name": appt.specialist.full_name if appt.specialist else None,
         "service_name": appt.service.name if appt.service else None,
+        "email_status": appt.email_status,
+        "email_error": _sanitize_email_error(appt.email_error),
         "patient": patient_dict,
         "specialist": specialist_dict,
         "service": service_dict,
@@ -242,7 +273,7 @@ def get_admin_appointment(
     )
     if not appt:
         raise HTTPException(status_code=404, detail="Appointment not found")
-    return _serialize_appointment(appt)
+    return _serialize_appointment(appt, include_patient_pii=True)
 
 
 class ApprovePayload(BaseModel):
@@ -295,26 +326,68 @@ def approve_appointment(
     appt.approved_by = admin.id
 
     _log_audit(db, admin.id, "approve_appointment", "appointment", appt.id, {"specialist_id": appt.specialist_id})
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Slot conflict: another active appointment exists at this date/time.",
+        )
     db.refresh(appt)
 
     patient = appt.patient
     patient_user = patient.user if patient else None
     patient_name = (patient.full_name or "Patient") if patient else "Patient"
     service_name = appt.service.name if appt.service else "Dental Service"
+    spec_name = appt.specialist.full_name if appt.specialist else "Dr. Jayasree"
+    patient_email = (patient_user.email if patient_user else None) or (patient.email if patient else None)
+    patient_mobile = (
+        f"{patient_user.country_code} {patient_user.mobile_number}".strip()
+        if patient_user and patient_user.mobile_number
+        else ""
+    )
 
     if patient_user:
         notification_service.notify_appointment_approved(
             db, patient_user.id, appt.id, str(appt.appointment_date), str(appt.appointment_time)
         )
-        full_number = f"{patient_user.country_code.replace('+', '')}{patient_user.mobile_number}"
-        whatsapp_service.send_appointment_approval(appt, patient_name, full_number, db=db)
+        if patient_user.mobile_number:
+            full_number = f"{patient_user.country_code.replace('+', '')}{patient_user.mobile_number}"
+            whatsapp_service.send_appointment_approval(appt, patient_name, full_number, db=db)
 
-    spec_name = appt.specialist.full_name if appt.specialist else None
-    filepath = pdf_service.generate_confirmation(appt, patient_name, service_name, spec_name)
+    filepath = pdf_service.generate_confirmation(
+        appointment=appt,
+        patient_name=patient_name,
+        service_name=service_name,
+        specialist_name=spec_name,
+        patient_dob=patient.dob if patient else None,
+        patient_gender=patient.gender if patient else None,
+        patient_mobile=patient_mobile,
+        patient_email=patient_email,
+        symptoms=appt.patient_notes,
+    )
     if filepath:
         db.add(AppointmentDocument(appointment_id=appt.id, document_type="confirmation", file_path=filepath))
         db.commit()
+
+    if patient_email:
+        sent, err_msg = email_service.send_appointment_approval_email(
+            to_email=patient_email,
+            patient_name=patient_name,
+            appointment_id=appt.id,
+            service_name=service_name,
+            doctor_name=spec_name,
+            appt_date=appt.appointment_date.strftime("%d %B %Y"),
+            appt_time=appt.appointment_time.strftime("%I:%M %p"),
+            pdf_path=filepath or None,
+        )
+        appt.email_status = "sent" if sent else "failed"
+        appt.email_error = err_msg
+    else:
+        appt.email_status = "skipped"
+        appt.email_error = "No patient email on record."
+    db.commit()
 
     db.refresh(appt)
     return _serialize_appointment(appt)
@@ -357,16 +430,38 @@ def reject_appointment(
     patient_user = patient.user if patient else None
     patient_name = (patient.full_name or "Patient") if patient else "Patient"
     service_name = appt.service.name if appt.service else "Dental Service"
+    spec_name = appt.specialist.full_name if appt.specialist else "Dr. Jayasree"
+    patient_email = (patient_user.email if patient_user else None) or (patient.email if patient else None)
 
     if patient_user:
         notification_service.notify_appointment_rejected(db, patient_user.id, appt.id, appt.rejection_reason)
-        full_number = f"{patient_user.country_code.replace('+', '')}{patient_user.mobile_number}"
-        whatsapp_service.send_appointment_rejection(appt, patient_name, full_number, appt.rejection_reason, db=db)
+        if patient_user.mobile_number:
+            full_number = f"{patient_user.country_code.replace('+', '')}{patient_user.mobile_number}"
+            whatsapp_service.send_appointment_rejection(appt, patient_name, full_number, appt.rejection_reason, db=db)
 
     filepath = pdf_service.generate_rejection(appt, patient_name, service_name, appt.rejection_reason)
     if filepath:
         db.add(AppointmentDocument(appointment_id=appt.id, document_type="rejection", file_path=filepath))
         db.commit()
+
+    if patient_email:
+        sent, err_msg = email_service.send_appointment_rejection_email(
+            to_email=patient_email,
+            patient_name=patient_name,
+            appointment_id=appt.id,
+            service_name=service_name,
+            doctor_name=spec_name,
+            appt_date=appt.appointment_date.strftime("%d %B %Y"),
+            appt_time=appt.appointment_time.strftime("%I:%M %p"),
+            reason=appt.rejection_reason,
+            pdf_path=filepath or None,
+        )
+        appt.email_status = "sent" if sent else "failed"
+        appt.email_error = err_msg
+    else:
+        appt.email_status = "skipped"
+        appt.email_error = "No patient email on record."
+    db.commit()
 
     db.refresh(appt)
     return _serialize_appointment(appt)
@@ -393,6 +488,11 @@ def reschedule_appointment(
     appt = db.query(Appointment).filter(Appointment.id == appointment_id).first()
     if not appt:
         raise HTTPException(status_code=404, detail="Appointment not found")
+    if appt.status not in ("pending", "approved", "rescheduled"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot reschedule an appointment with status '{appt.status}'",
+        )
 
     target_date = data.new_date or data.appointment_date
     target_time = data.new_time or data.appointment_time
@@ -410,8 +510,10 @@ def reschedule_appointment(
     ):
         raise HTTPException(status_code=409, detail="Target slot already has a conflicting appointment.")
 
-    old_date = str(appt.appointment_date)
-    old_time = str(appt.appointment_time)
+    old_date_obj = appt.appointment_date
+    old_time_obj = appt.appointment_time
+    old_date = old_date_obj.strftime("%d %B %Y")
+    old_time = old_time_obj.strftime("%I:%M %p")
 
     appt.appointment_date = target_date
     appt.appointment_time = target_time
@@ -423,27 +525,58 @@ def reschedule_appointment(
         "reschedule_appointment",
         "appointment",
         appt.id,
-        {"old_date": old_date, "old_time": old_time, "new_date": target_date, "new_time": target_time},
+        {"old_date": str(old_date_obj), "old_time": str(old_time_obj), "new_date": target_date, "new_time": target_time},
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Target slot already has a conflicting appointment.",
+        )
     db.refresh(appt)
 
     patient = appt.patient
     patient_user = patient.user if patient else None
     patient_name = (patient.full_name or "Patient") if patient else "Patient"
     service_name = appt.service.name if appt.service else "Dental Service"
+    spec_name = appt.specialist.full_name if appt.specialist else "Dr. Jayasree"
+    patient_email = (patient_user.email if patient_user else None) or (patient.email if patient else None)
 
     if patient_user:
         notification_service.notify_appointment_rescheduled(
             db, patient_user.id, appt.id, str(target_date), str(target_time)
         )
-        full_number = f"{patient_user.country_code.replace('+', '')}{patient_user.mobile_number}"
-        whatsapp_service.send_appointment_reschedule(appt, patient_name, full_number, old_date, old_time, db=db)
+        if patient_user.mobile_number:
+            full_number = f"{patient_user.country_code.replace('+', '')}{patient_user.mobile_number}"
+            whatsapp_service.send_appointment_reschedule(appt, patient_name, full_number, str(old_date_obj), str(old_time_obj), db=db)
 
     filepath = pdf_service.generate_reschedule(appt, patient_name, service_name, old_date, old_time)
     if filepath:
         db.add(AppointmentDocument(appointment_id=appt.id, document_type="reschedule", file_path=filepath))
         db.commit()
+
+    if patient_email:
+        sent, err_msg = email_service.send_appointment_reschedule_email(
+            to_email=patient_email,
+            patient_name=patient_name,
+            appointment_id=appt.id,
+            service_name=service_name,
+            doctor_name=spec_name,
+            old_date=old_date,
+            old_time=old_time,
+            new_date=appt.appointment_date.strftime("%d %B %Y"),
+            new_time=appt.appointment_time.strftime("%I:%M %p"),
+            reason=data.reason or data.admin_notes,
+            pdf_path=filepath or None,
+        )
+        appt.email_status = "sent" if sent else "failed"
+        appt.email_error = err_msg
+    else:
+        appt.email_status = "skipped"
+        appt.email_error = "No patient email on record."
+    db.commit()
 
     db.refresh(appt)
     return _serialize_appointment(appt)
@@ -459,6 +592,11 @@ def complete_appointment(
     appt = db.query(Appointment).filter(Appointment.id == appointment_id).first()
     if not appt:
         raise HTTPException(status_code=404, detail="Appointment not found")
+    if appt.status not in ("approved", "rescheduled"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot mark an appointment with status '{appt.status}' as completed",
+        )
     appt.status = "completed"
     _log_audit(db, admin.id, "complete_appointment", "appointment", appt.id, {})
     db.commit()
@@ -475,6 +613,11 @@ def no_show_appointment(
     appt = db.query(Appointment).filter(Appointment.id == appointment_id).first()
     if not appt:
         raise HTTPException(status_code=404, detail="Appointment not found")
+    if appt.status not in ("approved", "rescheduled"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot mark an appointment with status '{appt.status}' as no-show",
+        )
     appt.status = "no_show"
     _log_audit(db, admin.id, "no_show_appointment", "appointment", appt.id, {})
     db.commit()
@@ -491,9 +634,52 @@ def admin_cancel_appointment(
     appt = db.query(Appointment).filter(Appointment.id == appointment_id).first()
     if not appt:
         raise HTTPException(status_code=404, detail="Appointment not found")
+    if appt.status == "cancelled":
+        return {"message": "Appointment already cancelled", "status": "cancelled"}
+    if appt.status not in ("pending", "approved", "rescheduled"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Cannot cancel an appointment with status '{appt.status}'",
+        )
+
     appt.status = "cancelled"
     _log_audit(db, admin.id, "cancel_appointment", "appointment", appt.id, {})
     db.commit()
+
+    patient = appt.patient
+    patient_user = patient.user if patient else None
+    if patient_user:
+        try:
+            notification_service.notify_appointment_cancelled(
+                db,
+                patient_user.id,
+                appt.id,
+                str(appt.appointment_date),
+                str(appt.appointment_time),
+            )
+        except Exception as exc:
+            db.rollback()
+            logger.warning("Failed to create cancellation notification for appt=%s: %s", appt.id, type(exc).__name__)
+
+    patient_email = (patient_user.email if patient_user else None) or (patient.email if patient else None)
+    if patient_email:
+        patient_name = (patient.full_name or "Patient") if patient else "Patient"
+        service_name = appt.service.name if appt.service else "Dental Service"
+        spec_name = appt.specialist.full_name if appt.specialist else "Dr. Jayasree"
+        sent, err_msg = email_service.send_appointment_cancellation_email(
+            to_email=patient_email,
+            patient_name=patient_name,
+            appointment_id=appt.id,
+            service_name=service_name,
+            doctor_name=spec_name,
+            appt_date=appt.appointment_date.strftime("%d %B %Y"),
+            appt_time=appt.appointment_time.strftime("%I:%M %p"),
+            cancelled_by="clinic",
+        )
+        appt.email_status = "sent" if sent else "failed"
+        appt.email_error = err_msg
+        db.commit()
+
     return {"message": "Appointment cancelled", "status": "cancelled"}
 
 
@@ -543,6 +729,14 @@ def resend_confirmation_email(
     appt = db.query(Appointment).filter(Appointment.id == appointment_id).first()
     if not appt:
         raise HTTPException(status_code=404, detail="Appointment not found")
+    if appt.status not in ("pending", "approved"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                f"Resend confirmation email is only supported for pending or approved appointments "
+                f"(current status: '{appt.status}')."
+            ),
+        )
 
     patient = appt.patient
     patient_user = patient.user if patient else None
@@ -568,7 +762,7 @@ def resend_confirmation_email(
         .order_by(AppointmentDocument.generated_at.desc())
         .first()
     )
-    pdf_path = doc.file_path if doc else ""
+    pdf_path = doc.file_path if doc and doc.file_path and Path(doc.file_path).exists() else ""
     if not pdf_path:
         pdf_path = pdf_service.generate_confirmation(
             appointment=appt,
@@ -594,6 +788,7 @@ def resend_confirmation_email(
         appt_date=appt.appointment_date.strftime("%d %B %Y"),
         appt_time=appt.appointment_time.strftime("%I:%M %p"),
         pdf_path=pdf_path or None,
+        is_pending=(appt.status == "pending"),
     )
     appt.email_status = "sent" if sent else "failed"
     appt.email_error = err_msg
@@ -612,32 +807,48 @@ def list_patients(
     _: User = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ):
-    users = db.query(User).filter(User.role == "patient").all()
+    query = (
+        db.query(User)
+        .outerjoin(PatientProfile, PatientProfile.user_id == User.id)
+        .options(joinedload(User.patient_profile))
+        .filter(User.role == "patient")
+    )
+    if search and search.strip():
+        q = f"%{search.strip()}%"
+        query = query.filter(
+            or_(
+                PatientProfile.full_name.ilike(q),
+                User.mobile_number.ilike(q),
+                PatientProfile.email.ilike(q),
+            )
+        )
+
+    total = query.count()
+    pages = max(1, math.ceil(total / size))
+    users = (
+        query.order_by(User.created_at.desc())
+        .offset((page - 1) * size)
+        .limit(size)
+        .all()
+    )
+
     items = []
     for u in users:
         p = u.patient_profile
-        item = {
-            "id": p.id if p else u.id,
-            "user_id": u.id,
-            "full_name": p.full_name if p and p.full_name else "Unnamed Patient",
-            "email": p.email if p else None,
-            "mobile_number": f"{u.country_code}{u.mobile_number}",
-            "dob": str(p.dob) if p and p.dob else None,
-            "gender": p.gender if p else None,
-            "address": p.address if p else None,
-            "created_at": u.created_at.isoformat() if u.created_at else None,
-        }
-        if search:
-            q = search.lower()
-            if q not in item["full_name"].lower() and q not in item["mobile_number"].lower():
-                continue
-        items.append(item)
+        items.append(
+            {
+                "id": p.id if p else u.id,
+                "user_id": u.id,
+                "full_name": p.full_name if p and p.full_name else "Unnamed Patient",
+                "email": p.email if p else None,
+                "mobile_number": f"{u.country_code}{u.mobile_number}",
+                "gender": p.gender if p else None,
+                "created_at": u.created_at.isoformat() if u.created_at else None,
+            }
+        )
 
-    total = len(items)
-    pages = max(1, math.ceil(total / size))
-    start = (page - 1) * size
     return {
-        "items": items[start : start + size],
+        "items": items,
         "total": total,
         "page": page,
         "size": size,
